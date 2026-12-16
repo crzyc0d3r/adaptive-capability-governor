@@ -1,0 +1,3 @@
+# Zero third-party runtime dependencies required.
+# adaptive-capability-governor runs solely on the Python 3.10+ standard library
+# (sqlite3, urllib.request, dataclasses, re, math, json, argparse, unittest).
