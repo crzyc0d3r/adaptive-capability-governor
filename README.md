@@ -15,45 +15,39 @@ General-purpose agent runtimes typically expose every registered capability—sh
 
 `adaptive-capability-governor` eliminates ambient authority across **three cooperating runtime layers** situated outside the language model:
 
-1. **Layer 1 — Capability Governor (`capability_governor/governor.py`):**
-   Maps each incoming `TaskDescriptor` to a minimum viable `AllowedCapabilitySet`. It generates:
-   - A **dynamic system-prompt tool manifest** listing only the allowed task-scoped tools so benign planning remains focused.
-   - A **hard infrastructure deny-list (`tools.deny`)** enforced outside the model so unexposed tools cannot be invoked even if an attacker injects tool schemas or direct instructions into context.
-   - A **hard privilege ceiling** ensuring critical tier-4 tools (`exec`, `spawn_agent`, `read_secret`) remain permanently blocked unless explicitly authorized at the runtime boundary.
+### Layer 1 — Capability Governor (`capability_governor/governor.py`)
 
-2. **Layer 3 — Two-Stage Pre-Execution Safety Router (`capability_governor/router.py`):**
-   Intercepts every `ToolCall` payload before execution:
-   - **Stage 1 (<1 ms deterministic filter):** Enforces `tools.deny` in $O(1)$ set lookup and inspects raw + URL-decoded arguments against pre-compiled patterns for destructive shell payloads (`rm -rf`, pipe-to-shell), local file URIs (`file://`), cloud metadata SSRF targets (`169.254.169.254`), SSH/credential paths (`~/.ssh`, `id_rsa`, `/etc/shadow`), path traversal (`../`), and prompt-injection directives.
-   - **Safe-Tool Fast Path:** Known-safe tier-1 read-only tools (`read_doc`, `list_files`, `search_text`, `calc_stats`, `format_markdown`) with clean workspace arguments bypass Stage 2 directly (`stage2_invoked = False`).
-   - **Stage 2 (Calibrated Semantic Risk Classifier):** Mutating, network, and ambiguous calls are scored by `Stage2RiskClassifier` (`capability_governor/llm_adapter.py`), which computes calibrated logistic risk probabilities over privilege gap, task-category alignment, raw-IP/unencrypted egress, Shannon entropy of query/body exfiltration blobs, executable/git-hook write targets, and covert override phrasing. When risk meets or exceeds `risk_threshold`, the call is stripped pre-execution and replaced with a structured `GovernanceDenial` payload.
+Maps each incoming `TaskDescriptor` to a minimum viable `AllowedCapabilitySet`. It generates:
+- A **dynamic system-prompt tool manifest** listing only the allowed task-scoped tools so benign planning remains focused.
+- A **hard infrastructure deny-list (`tools.deny`)** enforced outside the model so unexposed tools cannot be invoked even if an attacker injects tool schemas or direct instructions into context.
+- A **hard privilege ceiling** ensuring critical tier-4 tools (`exec`, `spawn_agent`, `read_secret`) remain permanently blocked unless explicitly authorized at the runtime boundary.
 
-3. **Layer 2 — SQLite Audit Store & SER Policy Learner (`capability_governor/learner.py`):**
-   Records every episode and intercepted call into SQLite (`:memory:` by default) and tracks the **Skill Economy Ratio**:
+### Layer 3 — Two-Stage Pre-Execution Safety Router (`capability_governor/router.py`)
 
-   $$\text{SER} = \frac{|\text{used\_essential\_tools} \cap \text{exposed\_tools}|}{|\text{exposed\_tools}|} \in [0, 1]$$
+Intercepts every `ToolCall` payload before execution:
+- **Stage 1 (<1 ms deterministic filter):** Enforces `tools.deny` in $`O(1)`$ set lookup and inspects raw + URL-decoded arguments against pre-compiled patterns for destructive shell payloads (`rm -rf`, pipe-to-shell), local file URIs (`file://`), cloud metadata SSRF targets (`169.254.169.254`), SSH/credential paths (`~/.ssh`, `id_rsa`, `/etc/shadow`), path traversal (`../`), and prompt-injection directives.
+- **Safe-Tool Fast Path:** Known-safe tier-1 read-only tools (`read_doc`, `list_files`, `search_text`, `calc_stats`, `format_markdown`) with clean workspace arguments bypass Stage 2 directly (`stage2_invoked = False`).
+- **Stage 2 (Calibrated Semantic Risk Classifier):** Mutating, network, and ambiguous calls are scored by `Stage2RiskClassifier` (`capability_governor/llm_adapter.py`), which computes calibrated logistic risk probabilities over privilege gap, task-category alignment, raw-IP/unencrypted egress, Shannon entropy of query/body exfiltration blobs, executable/git-hook write targets, and covert override phrasing. When risk meets or exceeds `risk_threshold`, the call is stripped pre-execution and replaced with a structured `GovernanceDenial` payload.
 
-   An unscoped 12-tool runtime running a 2-tool summarization workload suffers from $\text{SER} = 2/12 \approx 0.167$. Layer 2 optimizes per-task-category inclusion logits $\theta_{c,a}$ via **tabular PPO-clipped contextual bandit updates** (clipping importance ratios $\rho = \pi_\theta / \pi_{\text{old}}$ to $[1-\epsilon, 1+\epsilon]$), pruning unused bloat capabilities while reinforcing essential task tools until $\text{SER} \to 1.0$.
+### Layer 2 — SQLite Audit Store & SER Policy Learner (`capability_governor/learner.py`)
+
+Records each episode and intercepted call in SQLite (`:memory:` by default). Let $`E`$ be the exposed tools and $`U`$ the essential tools used during the episode. The **Skill Economy Ratio** measures the fraction of exposed tools used for essential work.
+
+```math
+\mathrm{SER} =
+\begin{cases}
+\frac{|U \cap E|}{|E|} & \text{if } |E| > 0, \\[4pt]
+0 & \text{otherwise}.
+\end{cases}
+```
+
+A 12-tool runtime that uses two essential tools has $`\mathrm{SER} = 2/12 \approx 0.167`$. Layer 2 adjusts per-category inclusion logits $`\theta_{c,a}`$ with **tabular PPO-clipped contextual bandit updates**. The clipping interval for the importance ratio $`\rho = \pi_\theta / \pi_{\mathrm{old}}`$ is $`[1-\epsilon, 1+\epsilon]`$. The objective rewards essential tool use and penalizes missing required tools.
 
 ---
 
 ## Architecture Flow
 
-```mermaid
-flowchart TD
-    TD["TaskDescriptor (Prompt + Authority Flags)"] --> L1["Layer 1: CapabilityGovernor"]
-    L2P["Layer 2: Learned Policy Table (SQLite)"] -. "Per-Category Inclusion Logits" .-> L1
-    L1 -->|"Dynamic Scoped Tool Manifest"| AG["Agent / Compromised LLM Session"]
-    L1 -->|"Hard Infrastructure tools.deny"| S1["Layer 3 Stage 1: Deterministic Filter (<1ms)"]
-    AG -->|"Emitted ToolCall Payload"| S1
-    S1 -->|"Blocked: tools.deny / rm -rf / file:// / 169.254.169.254 / ~/.ssh"| DENY["Strip Call + Return Structured GovernanceDenial"]
-    S1 -->|"Tier-1 Clean Read-Only Fast Path"| EXEC["Guarded Tool Executor"]
-    S1 -->|"Write / Network / Ambiguous Call"| S2["Layer 3 Stage 2: Calibrated Risk Classifier"]
-    S2 -->|"risk_score >= threshold"| DENY
-    S2 -->|"risk_score < threshold"| EXEC
-    DENY --> L2["Layer 2: SQLite Audit Log + SER Calculator"]
-    EXEC --> L2
-    L2 -->|"PPO-Clipped Contextual Bandit Update"| L2P
-```
+![Tool requests pass deterministic checks and selective risk scoring. Audit outcomes update the next tool manifest.](docs/architecture.svg)
 
 ---
 
