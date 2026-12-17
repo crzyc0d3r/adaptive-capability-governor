@@ -60,7 +60,7 @@ A 12-tool runtime that uses two essential tools has $`\mathrm{SER} = 2/12 \appro
 | `capability_governor/router.py` | **Layer 3:** `SafetyRouter`, `ToolCall`, `InterceptionDecision`, and `GovernanceDenial` implementing `<1ms` Stage-1 deterministic filtering, read-only fast-path bypass, Stage-2 escalation, and `execute_guarded` stripping. |
 | `capability_governor/learner.py` | **Layer 2:** `PolicyLearner` and `compute_ser` implementing SQLite telemetry (`episodes`, `tool_audit_log`, `capability_policies`) and tabular PPO-clipped policy optimization. |
 | `capability_governor/llm_adapter.py` | **Stage-2 Scorer:** `LogisticFeatureRiskScorer` (calibrated Shannon-entropy + structural logistic classifier) and `Stage2RiskClassifier` with optional stdlib `urllib.request` OpenAI / Anthropic HTTP blending. |
-| `capability_governor/cli.py` | Runnable `N=100` mixed benign + adversarial evaluation benchmark reporting rolling-window `SER` convergence and interception metrics. |
+| `capability_governor/cli.py` | Runnable $`N = 100`$ mixed benign + adversarial evaluation benchmark reporting rolling-window `SER` convergence and interception metrics. |
 | `capability_governor/__main__.py` | Module entrypoint enabling `python -m capability_governor`. |
 | `tests/test_governor.py` | Unit and integration test suite covering prompt-injection containment, SER convergence, Stage-1 fast-path routing, Stage-2 semantic blocking, stdlib HTTP adapters, and CLI execution. |
 
@@ -70,7 +70,7 @@ A 12-tool runtime that uses two essential tools has $`\mathrm{SER} = 2/12 \appro
 
 No third-party packages are required (`python` 3.10+ stdlib only).
 
-### 1. Run the `N=100` Benign + Adversarial Evaluation Suite
+### 1. Run the $`N = 100`$ Benign + Adversarial Evaluation Suite
 
 ```bash
 python -m capability_governor
