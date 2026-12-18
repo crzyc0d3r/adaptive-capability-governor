@@ -179,6 +179,7 @@ class PolicyLearner:
             SELECT tool_name, inclusion_prob, active
             FROM capability_policies
             WHERE task_category = ?
+            ORDER BY tool_name ASC
             """,
             (task_category,),
         ).fetchall()
@@ -265,6 +266,7 @@ class PolicyLearner:
         }
 
         cur = self._conn.cursor()
+        cur.execute("DELETE FROM tool_audit_log WHERE episode_id = ?", (episode_id,))
         if audit_rows:
             cur.executemany(
                 """
@@ -346,15 +348,17 @@ class PolicyLearner:
     def update_policy(self, episode_ids: list[str] | None = None) -> dict[str, Any]:
         """Run tabular PPO-clipped policy updates over untrained SQLite episodes."""
         cur = self._conn.cursor()
-        if episode_ids:
+        if episode_ids is not None:
+            if not episode_ids:
+                return {"episodes_processed": 0, "clipped_steps": 0, "updated_categories": []}
             placeholders = ",".join("?" for _ in episode_ids)
             ep_rows = cur.execute(
-                f"SELECT * FROM episodes WHERE episode_id IN ({placeholders}) ORDER BY created_at ASC",
+                f"SELECT * FROM episodes WHERE episode_id IN ({placeholders}) ORDER BY created_at ASC, rowid ASC",
                 tuple(episode_ids),
             ).fetchall()
         else:
             ep_rows = cur.execute(
-                "SELECT * FROM episodes WHERE trained = 0 ORDER BY created_at ASC"
+                "SELECT * FROM episodes WHERE trained = 0 ORDER BY created_at ASC, rowid ASC"
             ).fetchall()
 
         if not ep_rows:

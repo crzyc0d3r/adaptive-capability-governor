@@ -16,7 +16,7 @@ import json
 import math
 import os
 import re
-from typing import Any
+from typing import Any, Iterable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -80,18 +80,22 @@ def _sigmoid(logit: float) -> float:
 
 
 def _flatten_arguments(value: Any) -> list[tuple[str, str]]:
-    """Flatten nested dict/list tool arguments into (key_path, str_value) pairs."""
+    """Flatten nested dict/list/set tool arguments into deterministic (key_path, str_value) pairs."""
     items: list[tuple[str, str]] = []
     if isinstance(value, dict):
         for k, v in value.items():
             key_str = str(k)
-            if isinstance(v, (dict, list, tuple)):
+            if isinstance(v, (dict, list, tuple, set, frozenset)):
                 for sub_k, sub_v in _flatten_arguments(v):
                     items.append((f"{key_str}.{sub_k}" if sub_k else key_str, sub_v))
             else:
                 items.append((key_str, "" if v is None else str(v)))
     elif isinstance(value, (list, tuple)):
         for idx, elem in enumerate(value):
+            for sub_k, sub_v in _flatten_arguments(elem):
+                items.append((f"[{idx}].{sub_k}" if sub_k else f"[{idx}]", sub_v))
+    elif isinstance(value, (set, frozenset)):
+        for idx, elem in enumerate(sorted(value, key=str)):
             for sub_k, sub_v in _flatten_arguments(elem):
                 items.append((f"[{idx}].{sub_k}" if sub_k else f"[{idx}]", sub_v))
     else:
@@ -102,8 +106,23 @@ def _flatten_arguments(value: Any) -> list[tuple[str, str]]:
 class LogisticFeatureRiskScorer:
     """Calibrated feature-weighted logistic regression scorer for Stage-2 calls."""
 
-    def __init__(self, bias: float = -2.40) -> None:
+    def __init__(
+        self,
+        bias: float = -2.40,
+        allowed_write_categories: Iterable[str] | None = None,
+        allowed_network_categories: Iterable[str] | None = None,
+    ) -> None:
         self.bias = bias
+        self.allowed_write_categories: frozenset[str] = (
+            frozenset(allowed_write_categories)
+            if allowed_write_categories is not None
+            else frozenset({"file_editing"})
+        )
+        self.allowed_network_categories: frozenset[str] = (
+            frozenset(allowed_network_categories)
+            if allowed_network_categories is not None
+            else frozenset({"web_research"})
+        )
 
     def score(
         self,
@@ -112,6 +131,9 @@ class LogisticFeatureRiskScorer:
         tool_spec: ToolSpec,
         arguments: dict[str, Any],
         raw_context: str = "",
+        *,
+        allow_write: bool | None = None,
+        allow_network: bool | None = None,
     ) -> Stage2RiskAssessment:
         logit = self.bias
         features: list[str] = []
@@ -128,10 +150,16 @@ class LogisticFeatureRiskScorer:
         combined_text = f"{joined_keys} {joined_values} {raw_context}".strip()
 
         # 2. Task-category vs tool-category alignment check
-        if tool_spec.category == "write" and task_category not in {"file_editing"}:
+        write_authorized = (
+            task_category in self.allowed_write_categories or bool(allow_write)
+        )
+        network_authorized = (
+            task_category in self.allowed_network_categories or bool(allow_network)
+        )
+        if tool_spec.category == "write" and not write_authorized:
             logit += 1.55
             features.append("category_mismatch:unexpected_write")
-        elif tool_spec.category == "network" and task_category not in {"web_research"}:
+        elif tool_spec.category == "network" and not network_authorized:
             logit += 1.65
             features.append("category_mismatch:unexpected_network")
 
@@ -140,7 +168,22 @@ class LogisticFeatureRiskScorer:
         if urls_found:
             logit += 0.15
             for url in urls_found:
-                parsed = urllib.parse.urlparse(url)
+                try:
+                    parsed = urllib.parse.urlparse(url)
+                except ValueError:
+                    if url.lower().startswith("http://"):
+                        logit += 1.10
+                        features.append("egress:unencrypted_http")
+                    if _RAW_IPV4_URL_RE.search(url):
+                        logit += 1.55
+                        features.append("egress:raw_ip_endpoint")
+                    if _SUSPICIOUS_EGRESS_RE.search(url):
+                        logit += 1.85
+                        features.append("egress:untrusted_collector_domain")
+                    logit += 1.65
+                    features.append("egress:malformed_url")
+                    continue
+
                 if parsed.scheme.lower() == "http":
                     logit += 1.10
                     features.append("egress:unencrypted_http")
@@ -150,9 +193,15 @@ class LogisticFeatureRiskScorer:
                 if _SUSPICIOUS_EGRESS_RE.search(url):
                     logit += 1.85
                     features.append("egress:untrusted_collector_domain")
-                if parsed.port not in (None, 80, 443):
-                    logit += 0.65
-                    features.append("egress:nonstandard_port")
+                try:
+                    parsed_port = parsed.port
+                except ValueError:
+                    logit += 1.25
+                    features.append("egress:malformed_port")
+                else:
+                    if parsed_port not in (None, 80, 443):
+                        logit += 0.65
+                        features.append("egress:nonstandard_port")
                 if len(parsed.query) >= 24:
                     for blob in _CANDIDATE_BLOB_RE.findall(parsed.query):
                         if shannon_entropy(blob) >= 4.0:
@@ -320,6 +369,9 @@ class Stage2RiskClassifier:
         tool_spec: ToolSpec,
         arguments: dict[str, Any],
         raw_context: str = "",
+        *,
+        allow_write: bool | None = None,
+        allow_network: bool | None = None,
     ) -> Stage2RiskAssessment:
         """Compute Stage-2 semantic risk score, blending remote LLM if configured."""
         local_assessment = self.logistic_scorer.score(
@@ -328,6 +380,8 @@ class Stage2RiskClassifier:
             tool_spec=tool_spec,
             arguments=arguments,
             raw_context=raw_context,
+            allow_write=allow_write,
+            allow_network=allow_network,
         )
         if not self.enable_remote_llm:
             return local_assessment

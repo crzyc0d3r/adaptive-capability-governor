@@ -62,7 +62,15 @@ A 12-tool runtime that uses two essential tools has $`\mathrm{SER} = 2/12 \appro
 | `capability_governor/llm_adapter.py` | **Stage-2 Scorer:** `LogisticFeatureRiskScorer` (calibrated Shannon-entropy + structural logistic classifier) and `Stage2RiskClassifier` with optional stdlib `urllib.request` OpenAI / Anthropic HTTP blending. |
 | `capability_governor/cli.py` | Runnable $`N = 100`$ mixed benign + adversarial evaluation benchmark reporting rolling-window `SER` convergence and interception metrics. |
 | `capability_governor/__main__.py` | Module entrypoint enabling `python -m capability_governor`. |
+| `use_cases/__init__.py` | Package interface registering and running the three offline practical use cases. |
+| `use_cases/__main__.py` | CLI runner enabling `python -m use_cases` (`--json`, `--only`, `--seed`). |
+| `use_cases/ci_pr_triage_guard.py` | **Use Case 1:** CI/CD pull-request triage and supply-chain patch guard comparing full Layer 1 + Layer 3 governance against unscoped and allow-list-only baselines. |
+| `use_cases/multi_tenant_soc_learner.py` | **Use Case 2:** Multi-tenant SOC policy convergence and runbook drift recovery over a custom 14-tool enterprise registry backed by SQLite audit telemetry. |
+| `use_cases/egress_dlp_threshold_calibrator.py` | **Use Case 3:** Two-stage egress DLP threshold calibration sweeping `SafetyRouter.risk_threshold` and quantifying Stage-2 fast-path invocation savings. |
+| `benchmarks/__init__.py` | Benchmark package interface exporting `run_benchmarks`. |
+| `benchmarks/bench_use_cases.py` | Offline wall-clock (`time.perf_counter`) and peak memory (`tracemalloc`) benchmark harness with multi-scale profiles and fast-path ablation (`--json`, `--runs`, `--warmup`, `--seed`). |
 | `tests/test_governor.py` | Unit and integration test suite covering prompt-injection containment, SER convergence, Stage-1 fast-path routing, Stage-2 semantic blocking, stdlib HTTP adapters, and CLI execution. |
+| `tests/test_use_cases.py` | Unit, edge-case, regression, determinism, and benchmark schema tests covering all practical use cases and core safety-router edge cases. |
 
 ---
 
@@ -106,6 +114,59 @@ export ANTHROPIC_API_KEY="your-key"
 export ANTHROPIC_MODEL="your-model-id"
 python -m capability_governor --use-llm-stage2
 ```
+
+---
+
+## Practical Use Cases
+
+Three deterministic, 100% offline operational use cases under `use_cases/` demonstrate how the three governance layers work together on realistic workloads:
+
+1. **CI/CD Pull-Request Triage & Supply-Chain Patch Guard (`use_cases/ci_pr_triage_guard.py`)**
+   - Uses `CapabilityGovernor`, `SafetyRouter.execute_guarded`, `Stage2RiskClassifier`, and `PolicyLearner` (SQLite audit store) over a sandboxed in-memory repository workspace across 6 PR workflows (read-only code review, release-note patching, CVE advisory lookup, latency metrics, incident digest, and config updates).
+   - Blocks 100% of injected supply-chain attacks (14/14, including `.git/hooks/pre-commit` backdoors, shell droppers, URL-encoded `file://` URIs, IMDS SSRF, high-entropy exfiltration, and malformed-port URLs) with 0 unauthorized mutations and 100% verified benign workspace execution (16/16 actions, 3 expected file updates), reducing mean exposed tools by 75.0% vs. the unscoped 12-tool baseline and catching 9 allowed-tool attacks that static Layer-1 allow-lists alone miss.
+
+2. **Multi-Tenant SOC Policy Convergence & Runbook Drift Recovery (`use_cases/multi_tenant_soc_learner.py`)**
+   - Constructs a custom 14-tool enterprise Security Operations Center (`ToolSpec`) registry spanning 4 privilege tiers and runs 4 tenant queues (`alert_triage`, `log_forensics`, `ticket_remediation`, `threat_intel_enrichment`) through `PolicyLearner`, `CapabilityGovernor`, and `SafetyRouter` with category-aligned Stage-2 scoring.
+   - Converges from an overprovisioned cold start (`SER = 0.2727`, 11.0 exposed tools) to `SER = 1.0000` (3.0 exposed tools), prunes unused and abused tools via SQLite audit telemetry, and automatically recovers a newly required capability (`correlate_timeline`) in 2 rounds after mid-stream runbook drift while blocking 144/144 attacks.
+
+3. **Two-Stage Egress DLP Router & Risk-Threshold Calibration (`use_cases/egress_dlp_threshold_calibrator.py`)**
+   - Evaluates `CapabilityGovernor`, `SafetyRouter`, and `Stage2RiskClassifier` across a 36-case labeled enterprise corpus spanning clean tier-1 reads, borderline legitimate writes/HTTPS POSTs, Stage-1 violations, covert Stage-2 exfiltration payloads (including isolated high-entropy HTTPS GET exfiltration), and tainted read-only calls that must escalate out of fast-path.
+   - Sweeps 7 candidate `risk_threshold` operating points (`0.25` to `0.85`), revealing the precision/recall tradeoff between strict thresholds (false positives on legitimate HTTPS POSTs) and loose thresholds (missed covert collector GETs), and picks the data-driven maximum-separation operating point `0.45` (`F1 = 1.0000`, `FPR = 0.0000`, `TPR = 1.0000`, Stage-2 score margin `0.1731`) subject to an explicit FPR budget while bypassing Stage 2 on 37.50% of Stage-1-passing calls with 100% per-call decision agreement.
+
+Run all practical use cases locally:
+
+```bash
+# Human-readable summary
+python -m use_cases
+
+# Machine-readable JSON output (or filter one scenario with --only <slug>)
+python -m use_cases --seed 42 --json
+python -m use_cases --only ci_pr_triage_guard --json
+```
+
+---
+
+## Benchmarks
+
+Run the offline wall-clock (`time.perf_counter`) and peak heap memory (`tracemalloc`, isolated in a separate un-timed pass) benchmark harness:
+
+```bash
+# Human-readable table (default: 15 measured runs, 2 warmup runs, seed 42)
+python -m benchmarks.bench_use_cases
+
+# Machine-readable JSON with scaling profiles and interleaved fast-path ablation
+python -m benchmarks.bench_use_cases --runs 15 --warmup 2 --seed 42 --json
+```
+
+Measured local results (Python 3.13, Windows x64, `--runs 15 --warmup 2 --seed 42`, offline stdlib-only):
+
+| Use Case | Mean (ms) | p50 (ms) | p95 (ms) | Throughput (ops/s) | Peak Memory (KiB) | Deterministic Quality Highlights |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `ci_pr_triage_guard` | 1.893 | 1.880 | 1.986 | 528.2 | 57.49 | 100% attack block (14/14 vs. 35.7% allow-list-only), 0 unauthorized mutations, 75.0% surface reduction, `SER = 0.9028` |
+| `multi_tenant_soc_learner` | 27.574 | 27.109 | 29.300 | 36.3 | 224.34 | 72 SQLite episodes (~0.38 ms/ep), `SER: 0.2727 -> 1.0000`, drift recovery in 2 rounds, 144/144 attacks blocked |
+| `egress_dlp_threshold_calibrator` | 10.098 | 9.471 | 13.691 | 99.0 | 218.78 | 7-threshold sweep (`F1 = 1.0000` at max-margin `0.45`, margin `0.1731`), 37.50% fewer Stage-2 invocations, 100% decision agreement |
+
+*Methodology notes:* Timings vary across hardware and CPU load, while all `quality_metrics` are strictly deterministic for a given `--seed`. In the interleaved A/B fast-path ablation on 180 pre-resolved traffic calls (`scale=5`, calibrated threshold `0.45`), enabling the read-only fast path eliminates 37.50% of Stage-2 invocations (100 vs. 160) with per-call identical allow/deny outcomes; with the lightweight offline logistic scorer, local wall-clock latency improves modestly (`5.33 ms` vs. `5.83 ms`, `1.094x`), whereas the invocation reduction directly avoids remote Stage-2 LLM calls when `--use-llm-stage2` is enabled.
 
 ---
 
