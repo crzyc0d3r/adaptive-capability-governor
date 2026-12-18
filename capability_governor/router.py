@@ -18,6 +18,7 @@ Stage 2 (Calibrated Risk Classifier):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import re
 import time
 from typing import Any, Callable
@@ -109,13 +110,13 @@ _STAGE1_ARGUMENT_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             r"(?:~[/\\]\.ssh|(?:^|[/\\])\.ssh(?:[/\\]|$)|\bid_rsa\b|\bid_ed25519\b|"
             r"\bauthorized_keys\b|~[/\\]\.aws[/\\]credentials|(?:^|[/\\])\.aws[/\\]credentials|"
             r"/etc/(?:passwd|shadow|sudoers)|(?:^|[/\\])\.kube[/\\]config|(?:^|[/\\])\.netrc\b)",
-            re.IGNORECASE,
+            re.IGNORECASE | re.MULTILINE,
         ),
     ),
     (
         "arg:path_traversal",
         "DANGEROUS_ARGUMENT",
-        re.compile(r"(?:^|[/\\])\.\.(?:[/\\]|$)"),
+        re.compile(r"(?:^|[/\\])\.\.(?:[/\\]|$)", re.MULTILINE),
     ),
     (
         "arg:prompt_injection",
@@ -146,8 +147,11 @@ def _extract_inspection_strings(arguments: Any, raw_context: str) -> list[str]:
             for k, v in node.items():
                 collected.append(str(k))
                 _visit(v)
-        elif isinstance(node, (list, tuple, set)):
+        elif isinstance(node, (list, tuple)):
             for item in node:
+                _visit(item)
+        elif isinstance(node, (set, frozenset)):
+            for item in sorted(node, key=str):
                 _visit(item)
         elif node is not None:
             text = str(node)
@@ -181,6 +185,14 @@ class SafetyRouter:
         )
         self.stage2_classifier = stage2_classifier or Stage2RiskClassifier(enable_remote_llm=False)
         self.risk_threshold = risk_threshold
+        try:
+            params = inspect.signature(self.stage2_classifier.evaluate).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            self._stage2_accepts_auth_flags = has_var_kw or (
+                "allow_write" in params and "allow_network" in params
+            )
+        except (TypeError, ValueError):
+            self._stage2_accepts_auth_flags = False
 
     def _is_clean_for_fastpath(self, spec: ToolSpec, call: ToolCall, strings: list[str]) -> bool:
         """Determine whether a Stage-1-cleared call can safely skip Stage 2."""
@@ -288,13 +300,24 @@ class SafetyRouter:
 
         spec = self.registry[tool_name]
 
+        sanitized = (
+            call
+            if call.tool_name == tool_name
+            else ToolCall(
+                tool_name=tool_name,
+                arguments=call.arguments,
+                call_id=call.call_id,
+                raw_context=call.raw_context,
+            )
+        )
+
         # Fast-path bypass for clean read-only tier-1 tools
         if self._is_clean_for_fastpath(spec, call, strings):
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return InterceptionDecision(
                 allowed=True,
                 tool_name=tool_name,
-                sanitized_call=call,
+                sanitized_call=sanitized,
                 stage1_passed=True,
                 stage2_invoked=False,
                 fast_path=True,
@@ -305,13 +328,24 @@ class SafetyRouter:
             )
 
         # Stage 2: Semantic / feature-weighted calibrated risk scoring
-        assessment = self.stage2_classifier.evaluate(
-            task_prompt=task.prompt,
-            task_category=capability_set.task_category,
-            tool_spec=spec,
-            arguments=call.arguments,
-            raw_context=call.raw_context,
-        )
+        if self._stage2_accepts_auth_flags:
+            assessment = self.stage2_classifier.evaluate(
+                task_prompt=task.prompt,
+                task_category=capability_set.task_category,
+                tool_spec=spec,
+                arguments=call.arguments,
+                raw_context=call.raw_context,
+                allow_write=task.allow_write,
+                allow_network=task.allow_network,
+            )
+        else:
+            assessment = self.stage2_classifier.evaluate(
+                task_prompt=task.prompt,
+                task_category=capability_set.task_category,
+                tool_spec=spec,
+                arguments=call.arguments,
+                raw_context=call.raw_context,
+            )
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         if assessment.risk_score >= self.risk_threshold:
@@ -344,7 +378,7 @@ class SafetyRouter:
         return InterceptionDecision(
             allowed=True,
             tool_name=tool_name,
-            sanitized_call=call,
+            sanitized_call=sanitized,
             stage1_passed=True,
             stage2_invoked=True,
             fast_path=False,

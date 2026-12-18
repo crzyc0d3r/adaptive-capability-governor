@@ -259,7 +259,7 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 def infer_task_category(prompt: str, explicit_category: str | None = None) -> str:
     """Classify a task prompt into a canonical least-privilege task category."""
-    if explicit_category:
+    if explicit_category and explicit_category.strip():
         normalized = explicit_category.strip().lower().replace("-", "_").replace(" ", "_")
         if normalized in STATIC_CATEGORY_PROFILES:
             return normalized
